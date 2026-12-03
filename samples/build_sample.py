@@ -16,6 +16,7 @@ Scenarios:
     verbose        Emits ~30 KiB per stream with numbered tail-checkable lines.
     hang           Long-running group; exercises the deadline/timeout path.
     failure        Emits an error and exits with status 3.
+    ticker         Periodic progress ticks (~6s); pause/resume demo workload.
 """
 
 from __future__ import annotations
@@ -125,6 +126,20 @@ def scenario_failure() -> int:
     return 3
 
 
+def scenario_ticker() -> int:
+    out("=== scenario=ticker: pausable build with periodic progress ticks ===")
+    worker = spawn_worker("ticker", "--ticks", "24", "--interval", "0.25")
+    out(f"ticker worker pid={worker.pid} started; build script waits (pause-safe)")
+    err("build-script: ticker scenario ready for pause/resume demos")
+    rc = worker.wait()
+    out(f"ticker worker exited rc={rc}")
+    if rc != 0:
+        err(f"ticker worker failed rc={rc}")
+        return rc
+    out("=== TICKER BUILD OK ===")
+    return 0
+
+
 SCENARIOS = {
     "build": scenario_build,
     "child-writer": scenario_child_writer,
@@ -132,6 +147,7 @@ SCENARIOS = {
     "verbose": scenario_verbose,
     "hang": scenario_hang,
     "failure": scenario_failure,
+    "ticker": scenario_ticker,
 }
 
 

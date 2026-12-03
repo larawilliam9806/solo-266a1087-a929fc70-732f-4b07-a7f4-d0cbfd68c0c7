@@ -14,6 +14,18 @@ process semantics:
 For truncation it additionally runs the built-in sample directly as an oracle
 and compares the API-retained suffix byte-for-byte with the true tail.
 
+It also drives the pause/resume feature end-to-end:
+
+  6. pause a ``ticker`` job (SIGSTOP the group), observe ``pausing``/``paused``,
+     prove /proc shows every member stopped and the remaining limit is frozen,
+     fire duplicate/concurrent pause requests (one segment only), resume and
+     verify the segment is deducted once and the job succeeds;
+  7. pause a ``hang`` job then cancel it: the paused group is still killed and
+     both streams are collected; pause/resume after wrap-up return 409.
+
+The stricter remaining-budget-timeout timing flow lives in
+``examples/pause_demo.py`` (and ``tests/test_pause.py``).
+
 Usage:
     python3 examples/api_demo.py [--base-url http://localhost:8000] [--timeout 60]
 
@@ -27,6 +39,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -170,6 +183,20 @@ class Report:
 def short(text: str, limit: int = 160) -> str:
     text = text.replace("\n", "\\n")
     return text if len(text) <= limit else text[:limit] + " …"
+
+
+def poll_until(client: "Client", job_id: str,
+               predicate: Callable[[Dict[str, Any]], bool],
+               timeout: float = 8.0, interval: float = 0.01) -> Optional[Dict[str, Any]]:
+    """Poll a job snapshot until ``predicate(snap)`` is true; return the snap."""
+    deadline = time.monotonic() + timeout
+    last: Optional[Dict[str, Any]] = None
+    while time.monotonic() < deadline:
+        last = client.get_job(job_id)
+        if predicate(last):
+            return last
+        time.sleep(interval)
+    return last
 
 
 def run_oracle_verbose() -> Tuple[bytes, bytes]:
@@ -457,6 +484,186 @@ def main() -> int:
     ids = {j["job_id"] for j in body["jobs"]}
     r.check(status == 200 and jid in ids and created["job_id"] in ids,
             "list endpoint contains created jobs", f"count={body.get('count')}")
+
+    # ----------------------------------------------------------------- 8. pause/resume
+    r.section("8. Pause / resume: SIGSTOP group, confirmed freeze, one deduction")
+    created = api.create_job(scenario="ticker", time_limit_seconds=30,
+                             log_budget_bytes=4096, label="selfcheck-pause-resume")
+    jid = created["job_id"]
+    print(f"  created ticker job {jid} (24 ticks x 0.25s, limit 30s)")
+    time.sleep(0.6)
+
+    status, body, _ = api.request("POST", f"/api/v1/jobs/{jid}/pause")
+    r.check(status == 200 and body.get("pause_requested") is True,
+            "POST /pause accepted", f"HTTP {status} {short(json.dumps(body))}")
+
+    phases: List[str] = []
+    paused_snap: Optional[Dict[str, Any]] = None
+    pause_deadline = time.monotonic() + 8.0
+    while time.monotonic() < pause_deadline:
+        s = api.get_job(jid)
+        phases.append(s["pause_status"])
+        if s["pause_status"] == "paused":
+            paused_snap = s
+            break
+        time.sleep(0.01)
+    r.check(paused_snap is not None, "job reached pause_status=paused",
+            f"phases tail={phases[-10:]}")
+    r.check("pausing" in phases, "observed the transient 'pausing' state (confirmation pending)",
+            f"phases={sorted(set(phases))}")
+    if paused_snap is not None:
+        print(f"  evidence: phases seen={sorted(set(phases))} "
+              f"live={paused_snap['group_live_count']} remaining={paused_snap['remaining_time_seconds']}")
+
+    group = api.get_group(jid)
+    live_members = [m for m in group["members"] if not m["zombie"]]
+    r.check(bool(live_members) and all(m["state"] in ("T", "t") for m in live_members),
+            "/group shows every live member stopped (state T)",
+            str([(m["pid"], m["state"]) for m in group["members"]]))
+
+    frozen_remaining = (paused_snap or {}).get("remaining_time_seconds")
+    rem_samples: List[float] = []
+    for _ in range(6):
+        time.sleep(0.2)
+        rem_samples.append(api.get_job(jid)["remaining_time_seconds"])
+    r.check(frozen_remaining is not None
+            and all(abs(x - frozen_remaining) <= 0.02 for x in rem_samples),
+            "remaining_time_seconds frozen while paused",
+            f"frozen={frozen_remaining} samples={rem_samples}")
+
+    # Concurrent + repeated duplicate pause requests must not create segments.
+    dup_outcomes: List[Tuple[int, Dict[str, Any]]] = []
+    dup_lock = threading.Lock()
+
+    def dup_pause() -> None:
+        st, bd, _ = api.request("POST", f"/api/v1/jobs/{jid}/pause")
+        with dup_lock:
+            dup_outcomes.append((st, bd))
+
+    dup_threads = [threading.Thread(target=dup_pause) for _ in range(5)]
+    for t in dup_threads:
+        t.start()
+    for t in dup_threads:
+        t.join()
+    st_dup, bd_dup, _ = api.request("POST", f"/api/v1/jobs/{jid}/pause")
+    dup_outcomes.append((st_dup, bd_dup))
+    r.check(all(st == 200 for st, _ in dup_outcomes),
+            "6 duplicate/concurrent pause requests -> HTTP 200",
+            str([st for st, _ in dup_outcomes]))
+    r.check(all(bd.get("duplicate") is True for _, bd in dup_outcomes),
+            "duplicate pause responses flagged duplicate=true",
+            str([bd.get("duplicate") for _, bd in dup_outcomes]))
+
+    status, body, _ = api.request("POST", f"/api/v1/jobs/{jid}/resume")
+    r.check(status == 200, "POST /resume -> 200", f"HTTP {status} {short(json.dumps(body))}")
+
+    resumed: Optional[Dict[str, Any]] = None
+    resume_deadline = time.monotonic() + 6.0
+    while time.monotonic() < resume_deadline:
+        s = api.get_job(jid)
+        if s["pause_status"] == "active" and s["pause_count"] == 1:
+            resumed = s
+            break
+        time.sleep(0.01)
+    r.check(resumed is not None, "resume closed exactly one confirmed segment",
+            f"last={api.get_job(jid).get('pause_segments')}")
+    if resumed is not None:
+        segs = resumed["pause_segments"]
+        r.check(len(segs) == 1 and segs[0]["ended_by"] == "resume",
+                "one segment attributed to resume", str(segs))
+        if segs:
+            r.check(0.9 <= segs[0]["duration_seconds"] <= 6.0,
+                    f"segment duration ~hold window ({segs[0]['duration_seconds']:.2f}s)",
+                    str(segs[0]))
+        r.check(abs(resumed["paused_seconds"] - segs[0]["duration_seconds"]) < 0.01
+                if segs else False,
+                "paused_seconds equals the single deducted segment")
+        r.check(abs(resumed["remaining_time_seconds"] - frozen_remaining) < 0.3,
+                "remaining budget continues from the frozen value",
+                f"frozen={frozen_remaining} resumed={resumed['remaining_time_seconds']}")
+        print(f"  resumed: remaining={resumed['remaining_time_seconds']}s "
+              f"paused={resumed['paused_seconds']}s segment={segs}")
+
+    final_pause = api.wait_terminal(jid, args.timeout)
+    r.check(final_pause["state"] == "succeeded",
+            "ticker job succeeds after pause/resume", f"state={final_pause['state']}")
+    r.check(final_pause["exit_code"] == 0, "ticker exit code 0", f"rc={final_pause['exit_code']}")
+    r.check(final_pause["pause_count"] == 1 and len(final_pause["pause_segments"]) == 1,
+            "terminal snapshot records exactly one pause segment")
+    r.check(final_pause["running_duration_seconds"] is not None
+            and final_pause["running_duration_seconds"] >= 5.0,
+            f"billable running time covers the ~6s ticker workload "
+            f"(got {final_pause['running_duration_seconds']})")
+    r.check(final_pause["duration_seconds"] > final_pause["running_duration_seconds"],
+            "wall duration includes the pause while running duration excludes it",
+            f"wall={final_pause['duration_seconds']} run={final_pause['running_duration_seconds']}")
+    r.check(abs((final_pause["duration_seconds"] - final_pause["running_duration_seconds"])
+                - final_pause["paused_seconds"]) < 0.3,
+            "accounting identity: wall - running == paused (deducted once)",
+            f"wall={final_pause['duration_seconds']} run={final_pause['running_duration_seconds']} "
+            f"paused={final_pause['paused_seconds']}")
+    logs_p = api.get_logs(jid)
+    r.check("ticker line 024/024" in logs_p["stdout"]["content"]
+            and "TICKER BUILD OK" in logs_p["stdout"]["content"],
+            "all ticker lines and final marker captured after resume",
+            short(logs_p["stdout"]["content"][-200:]))
+    r.check("ticker checkpoint 020/024" in logs_p["stderr"]["content"],
+            "stderr ticker checkpoints captured")
+    r.check(api.get_group(jid)["live_count"] == 0, "group empty after pause/resume run")
+    st_term, _, _ = api.request("POST", f"/api/v1/jobs/{jid}/pause")
+    r.check(st_term == 409, "pause after terminal -> 409", f"HTTP {st_term}")
+
+    # --------------------------------------------------------- 9. pause then cancel
+    r.section("9. Pause then cancel: paused group killed, both streams collected, 409 rules")
+    created = api.create_job(scenario="hang", time_limit_seconds=60,
+                             log_budget_bytes=2048, label="selfcheck-pause-cancel")
+    jid = created["job_id"]
+    print(f"  created hang job {jid} (limit 60s; will pause + cancel)")
+    time.sleep(0.7)
+
+    status, _, _ = api.request("POST", f"/api/v1/jobs/{jid}/pause")
+    r.check(status == 200, "POST /pause on hang -> 200", f"HTTP {status}")
+    pc = poll_until(api, jid, lambda s: s["pause_status"] == "paused", timeout=8.0)
+    r.check(pc is not None and pc["group_live_count"] >= 2,
+            "hang job confirmed paused with >=2 live members", str(pc))
+    g_cancel = api.get_group(jid)
+    live_c = [m for m in g_cancel["members"] if not m["zombie"]]
+    r.check(bool(live_c) and all(m["state"] in ("T", "t") for m in live_c),
+            "paused hang group all in state T",
+            str([(m["pid"], m["state"]) for m in g_cancel["members"]]))
+
+    status, body, _ = api.request("POST", f"/api/v1/jobs/{jid}/cancel")
+    r.check(status == 200 and body.get("cancel_requested") is True,
+            "POST /cancel on paused job -> 200", f"HTTP {status} {body}")
+    st_p, bp, _ = api.request("POST", f"/api/v1/jobs/{jid}/pause")
+    st_r, br, _ = api.request("POST", f"/api/v1/jobs/{jid}/resume")
+    r.check(st_p == 409 and bool(bp.get("detail")),
+            "pause after cancel wrap-up -> 409", f"HTTP {st_p} {short(json.dumps(bp))}")
+    r.check(st_r == 409 and bool(br.get("detail")),
+            "resume after cancel wrap-up -> 409", f"HTTP {st_r} {short(json.dumps(br))}")
+
+    final_c = api.wait_terminal(jid, args.timeout)
+    r.check(final_c["state"] == "cancelled",
+            "pause-then-cancel converges to cancelled", f"state={final_c['state']}")
+    r.check(final_c["cancelled"] is True and final_c["stop_reason"] == "cancel",
+            "cancelled flags/stop_reason set", str({k: final_c.get(k) for k in
+                                                    ("cancelled", "stop_reason")}))
+    r.check(any("TERM" in s or "KILL" in s for s in final_c["kill_signals"]),
+            f"group terminated by signal: {final_c['kill_signals']}")
+    r.check(api.get_group(jid)["live_count"] == 0,
+            "group empty after pause-cancel cleanup")
+    logs_c = api.get_logs(jid)
+    r.check("hang worker" in logs_c["stdout"]["content"],
+            "pre-cancel hang output collected", short(logs_c["stdout"]["content"]))
+    r.check(logs_c["stdout"]["drained"] and logs_c["stderr"]["drained"],
+            "both pipes drained during pause-cancel cleanup")
+    r.check(final_c["pause_count"] == 1
+            and len(final_c["pause_segments"]) == 1
+            and final_c["pause_segments"][0]["ended_by"] == "cancel",
+            "confirmed pause segment closed once and attributed to cancel",
+            str(final_c["pause_segments"]))
+    st_after, _, _ = api.request("POST", f"/api/v1/jobs/{jid}/pause")
+    r.check(st_after == 409, "pause after cancelled terminal -> 409", f"HTTP {st_after}")
 
     # ----------------------------------------------------------------- summary
     print("\n" + "#" * 78)

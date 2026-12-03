@@ -16,6 +16,7 @@ Scenario = Literal[
     "verbose",        # emits >> 2 KiB per stream for truncation checks
     "hang",           # long-running group for timeout checks
     "failure",        # build step fails with exit code 3
+    "ticker",         # periodic progress ticks; designed for pause/resume demos
 ]
 
 

@@ -32,6 +32,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .logs import StreamLog
+from .pause import (
+    PauseTracker,
+    PHASE_ACTIVE,
+    PHASE_PAUSING,
+    PHASE_PAUSED,
+    all_group_stopped,
+)
 from .procgroup import kill_group, list_group_members, signal_name
 
 logger = logging.getLogger("ci_jobs")
@@ -46,6 +53,11 @@ CANCELLED = "cancelled"
 ERROR = "error"
 
 TERMINAL_STATES = {SUCCEEDED, FAILED, TIMEOUT, CANCELLED, ERROR}
+
+
+class JobControlConflict(RuntimeError):
+    """Raised when pause/resume is requested after stop wrap-up began or the
+    job already reached a terminal state.  The API maps this to HTTP 409."""
 
 #: How long to wait after SIGTERM before escalating to SIGKILL.
 SIGTERM_GRACE_SECONDS = 2.0
@@ -86,6 +98,8 @@ class Job:
         self.ended_wall: Optional[float] = None
         self.started_mono: Optional[float] = None
         self.duration_seconds: Optional[float] = None
+        #: Wall duration minus all confirmed pause segments (the billable run).
+        self.running_duration_seconds: Optional[float] = None
 
         self.state: str = QUEUED
         self.error: Optional[str] = None
@@ -107,6 +121,13 @@ class Job:
         self.stdout = StreamLog(self.log_budget_bytes)
         self.stderr = StreamLog(self.log_budget_bytes)
 
+        # Pause/resume accounting and the API -> supervisor request flags.  The
+        # PauseTracker is mutated only by the supervisor thread; the API layer
+        # sets the boolean flags under ``_lock`` and reads snapshots.
+        self.pause = PauseTracker()
+        self.pause_requested = False
+        self.resume_requested = False
+
         # Control flags.
         self.cancel_requested = False
         self.timed_out = False
@@ -123,7 +144,13 @@ class Job:
         self.exit_code = exit_code
         self.ended_wall = time.time()
         if self.started_mono is not None:
-            self.duration_seconds = max(0.0, time.monotonic() - self.started_mono)
+            wall_duration = max(0.0, time.monotonic() - self.started_mono)
+            self.duration_seconds = wall_duration
+            # Every confirmed pause segment is closed by the supervisor before
+            # terminal assignment, so paused_total is the full deducted time.
+            self.running_duration_seconds = max(
+                0.0, wall_duration - self.pause.paused_total
+            )
 
 
 class JobManager:
@@ -182,6 +209,93 @@ class JobManager:
             job.cancel_requested = True
         return True
 
+    # ------------------------------------------------------------- pause control
+    @staticmethod
+    def _control_open(job: Job) -> None:
+        """Raise JobControlConflict once cancel/timeout wrap-up or terminal."""
+        if job.state in TERMINAL_STATES:
+            raise JobControlConflict(
+                f"job {job.id} is already terminal ({job.state}); "
+                "pause/resume are rejected"
+            )
+        if job.stop_reason is not None or job.cancel_requested:
+            raise JobControlConflict(
+                f"job {job.id} stop wrap-up ({job.stop_reason or 'cancel'}) "
+                "has started; pause/resume are rejected"
+            )
+
+    def pause_view(self, job: Job) -> Dict[str, Any]:
+        now = time.monotonic()
+        status = job.pause.status(
+            now, job.started_mono, job.time_limit_seconds
+        )
+        remaining = (
+            round(status["remaining"], 3)
+            if status["remaining"] is not None else None
+        )
+        phase = status["phase"]
+        return {
+            "pause_status": phase,
+            # Aliases for callers that prefer ``pause_state`` / ``remaining_seconds``.
+            "pause_state": phase,
+            "is_paused": phase == PHASE_PAUSED,
+            "pause_count": status["pause_count"],
+            "paused_seconds": round(status["paused_total"], 3),
+            "remaining_time_seconds": remaining,
+            "remaining_seconds": remaining,
+            "pause_segments": [self._segment_view(s) for s in status["segments"]],
+        }
+
+    @staticmethod
+    def _segment_view(seg: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "seq": seg["seq"],
+            "started_at": iso_timestamp(seg.get("started_wall")),
+            "ended_at": iso_timestamp(seg.get("ended_wall")),
+            "duration_seconds": round(float(seg["duration_seconds"]), 3),
+            "ended_by": seg["ended_by"],
+        }
+
+    def request_pause(self, job: Job) -> Dict[str, Any]:
+        """Accept an idempotent pause request.
+
+        A pause already pending/confirmed (or a request flag already waiting
+        for the supervisor) yields ``duplicate=True`` and creates no new
+        segment.  Requests after stop wrap-up/terminal raise
+        :class:`JobControlConflict` (HTTP 409).
+        """
+        with job._lock:
+            self._control_open(job)
+            phase = job.pause.phase
+            if phase in (PHASE_PAUSING, PHASE_PAUSED) or job.pause_requested:
+                view = self.pause_view(job)
+                view.update({"job_id": job.id, "state": job.state,
+                             "pause_requested": False, "duplicate": True})
+                return view
+            job.pause_requested = True
+            view = self.pause_view(job)
+            view.update({"job_id": job.id, "state": job.state,
+                         "pause_requested": True, "duplicate": False})
+            return view
+
+    def request_resume(self, job: Job) -> Dict[str, Any]:
+        """Accept an idempotent resume request (see request_pause)."""
+        with job._lock:
+            self._control_open(job)
+            phase = job.pause.phase
+            # Already a resume waiting for the supervisor, or nothing is paused
+            # and no pause is queued ahead of us: idempotent no-op.
+            if job.resume_requested or (phase == PHASE_ACTIVE and not job.pause_requested):
+                view = self.pause_view(job)
+                view.update({"job_id": job.id, "state": job.state,
+                             "resume_requested": False, "duplicate": True})
+                return view
+            job.resume_requested = True
+            view = self.pause_view(job)
+            view.update({"job_id": job.id, "state": job.state,
+                         "resume_requested": True, "duplicate": False})
+            return view
+
     def shutdown(self) -> None:
         """Best-effort cleanup on API process exit: stop every active group."""
         self._shutdown = True
@@ -192,6 +306,7 @@ class JobManager:
 
     # ------------------------------------------------------------------ snapshots
     def status_snapshot(self, job: Job) -> Dict[str, Any]:
+        pause = self.pause_view(job)
         return {
             "job_id": job.id,
             "scenario": job.scenario,
@@ -203,7 +318,19 @@ class JobManager:
             "duration_seconds": (
                 round(job.duration_seconds, 3) if job.duration_seconds is not None else None
             ),
+            "running_duration_seconds": (
+                round(job.running_duration_seconds, 3)
+                if job.running_duration_seconds is not None else None
+            ),
             "time_limit_seconds": job.time_limit_seconds,
+            "remaining_time_seconds": pause["remaining_time_seconds"],
+            "remaining_seconds": pause["remaining_seconds"],
+            "pause_status": pause["pause_status"],
+            "pause_state": pause["pause_state"],
+            "is_paused": pause["is_paused"],
+            "pause_count": pause["pause_count"],
+            "paused_seconds": pause["paused_seconds"],
+            "pause_segments": pause["pause_segments"],
             "log_budget_bytes": job.log_budget_bytes,
             "timed_out": job.timed_out,
             "cancel_requested": job.cancel_requested,
@@ -310,7 +437,8 @@ class JobManager:
         out_thread.start()
         err_thread.start()
 
-        deadline_mono = job.started_mono + job.time_limit_seconds
+        started_mono = job.started_mono
+        pause = job.pause
         stop_reason: Optional[str] = None  # "timeout" | "cancel"
         stop_started_mono: Optional[float] = None
         escalate_at_mono: Optional[float] = None
@@ -319,6 +447,7 @@ class JobManager:
         try:
             while True:
                 now = time.monotonic()
+                wall = time.time()
 
                 # Reap / observe the direct leader (the build script itself).
                 rc = proc.poll()
@@ -335,6 +464,75 @@ class JobManager:
                 out_eof = job.stdout.drained
                 err_eof = job.stderr.drained
 
+                # ---- consume pause/resume request flags (single consumer) ----
+                # Pause is handled before resume so a pause and an immediate
+                # resume queued in the same tick net out to no frozen segment.
+                if job.pause_requested:
+                    job.pause_requested = False
+                    if (
+                        stop_reason is None
+                        and not job.cancel_requested
+                        and pause.phase == PHASE_ACTIVE
+                        and pause.request_pause()
+                    ):
+                        logger.info(
+                            "job %s pause requested; sending SIGSTOP to group %s (%d live)",
+                            job.id, job.pgid, len(live),
+                        )
+                        kill_group(job.pgid, signal.SIGSTOP)
+
+                if job.resume_requested:
+                    job.resume_requested = False
+                    action, seg = pause.resume(now, wall)
+                    if action == "closed" and seg is not None:
+                        logger.info(
+                            "job %s resumed after confirmed pause #%d (%.3fs deducted)",
+                            job.id, seg["seq"], seg["duration_seconds"],
+                        )
+                        # Resume the whole group; processes that were not yet
+                        # stopped are unaffected by SIGCONT.
+                        kill_group(job.pgid, signal.SIGCONT)
+                    elif action == "cancelled-pending":
+                        logger.info(
+                            "job %s resume arrived before pause confirmation; "
+                            "undoing pending SIGSTOP", job.id,
+                        )
+                        kill_group(job.pgid, signal.SIGCONT)
+
+                # ---- pause confirmation: all live group members stopped? -----
+                # The run clock is frozen ONLY here, once the scan proves every
+                # non-zombie member is in T/t state.  The pausing window and
+                # any unconfirmed request keep counting against the limit.
+                if pause.phase == PHASE_PAUSING:
+                    deadline_at = pause.deadline_mono(started_mono, job.time_limit_seconds)
+                    if not live:
+                        # No live process left to stop; the normal completion /
+                        # timeout logic decides the job.  Drop the pending pause.
+                        pause.abort_pending()
+                        logger.info(
+                            "job %s group empty while pause confirming; pause dropped", job.id
+                        )
+                    elif all_group_stopped(members):
+                        if now >= deadline_at:
+                            # The deadline was reached before stop-all was
+                            # confirmed: per contract this is an ordinary timeout
+                            # (the trigger below fires with the group still live).
+                            logger.warning(
+                                "job %s limit reached (%.2fs) before pause "
+                                "confirmation with %d member(s); timeout proceeds",
+                                job.id, job.time_limit_seconds, len(live),
+                            )
+                        else:
+                            pause.confirm(now, wall)
+                            logger.info(
+                                "job %s pause confirmed: all %d live group "
+                                "process(es) stopped; clock frozen, remaining=%.3fs",
+                                job.id, len(live),
+                                pause.remaining_seconds(
+                                    now, started_mono, job.time_limit_seconds
+                                ),
+                            )
+
                 # ---- stop triggers -------------------------------------------------
                 if stop_reason is None:
                     if job.cancel_requested:
@@ -342,27 +540,46 @@ class JobManager:
                         stop_started_mono = now
                         job.stop_reason = "cancel"
                         job.cancelled = True
+                        seg = pause.begin_stop(now, wall, "cancel")
+                        if seg is not None:
+                            logger.info(
+                                "job %s cancel while paused; confirmed pause #%d "
+                                "(%.3fs) counted once before cleanup",
+                                job.id, seg["seq"], seg["duration_seconds"],
+                            )
                         logger.info("job %s cancel requested; signalling group %s", job.id, job.pgid)
+                        # Wake stopped members so SIGTERM is delivered and
+                        # handled; harmless to already-running members.
+                        kill_group(job.pgid, signal.SIGCONT)
                         if kill_group(job.pgid, signal.SIGTERM):
                             job.kill_signals.append(signal_name(signal.SIGTERM))
                         escalate_at_mono = now + SIGTERM_GRACE_SECONDS
-                    elif now >= deadline_mono:
-                        if live:
-                            # Deadline reached WITH processes still in the group.
-                            # Record the timeout decision immediately (visible via
-                            # timed_out/stop_reason) but keep state=running until
-                            # the group is killed and the pipes are fully drained;
-                            # the terminal state is assigned at finalize below.
+                    elif pause.phase != PHASE_PAUSED:
+                        # While fully paused the clock is frozen (the open
+                        # segment is not yet in paused_total); deadline
+                        # enforcement resumes only after the segment closes.
+                        deadline_at = pause.deadline_mono(started_mono, job.time_limit_seconds)
+                        if now >= deadline_at and live:
+                            # Deadline reached WITH processes still in the group
+                            # (this also covers a pause whose confirmation lost
+                            # the deadline race).  Record the timeout decision
+                            # immediately (visible via timed_out/stop_reason) but
+                            # keep state=running until the group is killed and
+                            # the pipes are fully drained; the terminal state is
+                            # assigned at finalize below.
                             stop_reason = "timeout"
                             stop_started_mono = now
                             job.stop_reason = "timeout"
                             job.timed_out = True
+                            seg = pause.begin_stop(now, wall, "timeout")
                             logger.warning(
                                 "job %s hit %.2fs limit with %d live group process(es) %s; "
-                                "terminating group %s",
+                                "terminating group %s%s",
                                 job.id, job.time_limit_seconds, len(live),
                                 job.group_pids, job.pgid,
+                                f" (open pause segment {seg['seq']} closed)" if seg else "",
                             )
+                            kill_group(job.pgid, signal.SIGCONT)
                             if kill_group(job.pgid, signal.SIGTERM):
                                 job.kill_signals.append(signal_name(signal.SIGTERM))
                             escalate_at_mono = now + SIGTERM_GRACE_SECONDS
@@ -381,6 +598,10 @@ class JobManager:
                 # ---- completion: group empty AND both pipes drained ---------------
                 fully_done = rc is not None and not live and out_eof and err_eof
                 if fully_done:
+                    # Accounting safety: close any open confirmed pause segment
+                    # before computing terminal run duration (normally a paused
+                    # job cannot reach this branch because its members are T).
+                    pause.close_open_segment(now, wall, ended_by="completed")
                     job.exit_code = rc
                     if stop_reason == "timeout":
                         job.mark_terminal(TIMEOUT, exit_code=rc)
@@ -389,9 +610,12 @@ class JobManager:
                     else:
                         job.mark_terminal(SUCCEEDED if rc == 0 else FAILED, exit_code=rc)
                     logger.info(
-                        "job %s finished state=%s rc=%s duration=%.3fs out=%d err=%d",
+                        "job %s finished state=%s rc=%s duration=%.3fs "
+                        "running=%.3fs paused=%.3fs pause_segments=%d out=%d err=%d",
                         job.id, job.state, rc,
                         job.duration_seconds or -1,
+                        job.running_duration_seconds or -1,
+                        pause.paused_total, pause.pause_count,
                         job.stdout.total_bytes, job.stderr.total_bytes,
                     )
                     break

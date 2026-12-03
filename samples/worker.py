@@ -10,6 +10,10 @@ Modes (argv):
                             stdout/stderr pipe write ends (redirect them to
                             /dev/null) and keep running (sleep) before exiting.
     hang --seconds S      : sleep (used by the timeout scenario).
+    ticker --ticks N --interval S
+                          : emit one numbered progress line per tick on stdout
+                            (plus a stderr checkpoint every 5 ticks) and sleep;
+                            a long, chatty, low-CPU job for pause/resume demos.
 
 The worker intentionally does NOT change its process group, so it stays in the
 job group created by the service.
@@ -79,6 +83,17 @@ def mode_hang(seconds: float) -> int:
     return 0
 
 
+def mode_ticker(ticks: int, interval: float) -> int:
+    emit(sys.stdout, f"ticker compiler started (pid={os.getpid()}) ticks={ticks} interval={interval}s")
+    for i in range(1, ticks + 1):
+        emit(sys.stdout, f"ticker line {i:03d}/{ticks:03d} (build progress)")
+        if i % 5 == 0:
+            emit(sys.stderr, f"ticker checkpoint {i:03d}/{ticks:03d} (progress on stderr)")
+        time.sleep(interval)
+    emit(sys.stdout, "ticker finished; all progress ticks emitted")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Built-in CI sample worker")
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -95,6 +110,10 @@ def main() -> int:
     p_hang = sub.add_parser("hang")
     p_hang.add_argument("--seconds", type=float, default=30.0)
 
+    p_ticker = sub.add_parser("ticker")
+    p_ticker.add_argument("--ticks", type=int, default=24)
+    p_ticker.add_argument("--interval", type=float, default=0.25)
+
     args = parser.parse_args()
 
     if args.mode == "quick":
@@ -105,6 +124,8 @@ def main() -> int:
         return mode_pipe_closer(args.hold)
     if args.mode == "hang":
         return mode_hang(args.seconds)
+    if args.mode == "ticker":
+        return mode_ticker(args.ticks, args.interval)
     parser.error(f"unknown mode {args.mode!r}")
     return 2
 

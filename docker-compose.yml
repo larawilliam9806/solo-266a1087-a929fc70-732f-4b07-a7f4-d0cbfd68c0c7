@@ -53,3 +53,21 @@ services:
     # The demo runs the verbose sample itself as an oracle (same image).
     command: ["python", "/app/examples/api_demo.py"]
     restart: "no"
+
+  # Focused pause/resume + pause/cancel walkthrough with timing assertions.
+  # Same image, same profile; `docker compose --profile demo up` runs both.
+  pause-demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ci-job-finalizer:1.0
+    container_name: ci-job-finalizer-pause-demo
+    profiles: ["demo"]
+    init: true
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      - API_BASE=http://api:8000
+    command: ["python", "/app/examples/pause_demo.py"]
+    restart: "no"
