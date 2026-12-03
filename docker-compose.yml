@@ -1,0 +1,55 @@
+# CI Job Finalizer — FastAPI Linux CI job wrap-up service.
+#
+# Start the API:
+#   docker compose up --build -d api
+#   docker compose ps
+#   curl http://localhost:8000/healthz
+#
+# Run the built-in API demo / self-check inside the compose network:
+#   docker compose --profile demo up --build demo
+#
+# Or run the demo from the host against the published port:
+#   API_BASE=http://localhost:8000 python3 examples/api_demo.py
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ci-job-finalizer:1.0
+    container_name: ci-job-finalizer
+    restart: unless-stopped
+    # tini as PID 1 reaps orphaned grandchildren and forwards SIGTERM.
+    init: true
+    ports:
+      - "8000:8000"
+    environment:
+      - CI_LOG_LEVEL=INFO
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"
+      interval: 2s
+      timeout: 4s
+      start_period: 6s
+      retries: 15
+
+  # One-shot example/self-check client.  Only starts with the `demo` profile.
+  demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ci-job-finalizer:1.0
+    container_name: ci-job-finalizer-demo
+    profiles: ["demo"]
+    init: true
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      - API_BASE=http://api:8000
+    # The demo runs the verbose sample itself as an oracle (same image).
+    command: ["python", "/app/examples/api_demo.py"]
+    restart: "no"
